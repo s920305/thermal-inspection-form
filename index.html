@@ -61,6 +61,8 @@ a { color: inherit; text-underline-offset: 3px; }
 .button:disabled { cursor: default; opacity: .55; }
 .button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
 .button.primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
+.button.danger { color: var(--error); border-color: #d9abb0; }
+.button.danger:hover { background: #fff0f0; border-color: #bf737c; }
 .bar .button { color: #f1f7ff; background: #203c58; border-color: #69849e; }
 .bar .button:hover { background: #2d4d6e; }
 .bar .button.primary { color: #172d44; background: #f0bf69; border-color: #f0bf69; }
@@ -358,6 +360,7 @@ a { color: inherit; text-underline-offset: 3px; }
             <div><h2 id="inspectionTitle">檢測紀錄</h2><p class="hint" id="recordCount" role="status"></p></div>
             <div class="record-actions">
               <button class="button" id="markGood" type="button">一鍵良好</button>
+              <button class="button danger" id="clearInspection" type="button" disabled>一鍵刪除</button>
               <button class="button primary" id="addRecord" type="button">新增檢測紀錄</button>
             </div>
           </div>
@@ -1210,6 +1213,7 @@ let draftVersion = 0;
 let editVersion = 0;
 let loadingDraft = true;
 let savingDraft = false;
+let resettingInspection = false;
 let automaticHumidityDate = '';
 let humidityRequest;
 const taipeiDate = new Intl.DateTimeFormat('sv-SE', {
@@ -1299,11 +1303,12 @@ $('humidity').addEventListener('input',() => {
   $('humidityStatus').textContent = $('humidity').value.trim() ? '溼度已改為手動填寫。' : '';
 });
 function updateTopActions() {
-  const busy = loadingDraft || importBusy || pendingImages > 0 ||
+  const busy = loadingDraft || resettingInspection || importBusy || pendingImages > 0 ||
     Array.from(readingTemperatures.values()).some(read => !read.background);
   $('print').disabled = $('toggle').disabled = busy;
   $('reviewPreview').disabled = busy;
   $('save').disabled = busy || savingDraft;
+  $('clearInspection').disabled = busy || savingDraft;
   for (const id of ['photoLibraryFiles','photoLibraryFolder','excelImport']) {
     $(id).disabled = loadingDraft || importBusy || pendingImages > 0;
   }
@@ -1399,6 +1404,7 @@ function restoreDraft(draft) {
       !Array.isArray(draft.added) || !Array.isArray(draft.open) || !Array.isArray(draft.photos)) {
     throw new Error('invalid-draft');
   }
+  if (draft.inspectionReset) resetInspectionView();
   const added = new Set(draft.added);
   for (let n = fixedRecords + 1; n <= maxRecords; n++) {
     if (added.has(n)) addRecord(false,n);
@@ -1470,6 +1476,66 @@ $('save').addEventListener('click', async () => {
     updateTopActions();
   }
 });
+function resetInspectionView() {
+  const records = $('recordFields');
+  for (const image of records.querySelectorAll('.image-preview img[src]')) URL.revokeObjectURL(image.src);
+  photoFiles.clear();
+  readingTemperatures.clear();
+  resetTemperatureWorker();
+  excelReferences.clear();
+  omittedLibraryPhotos.clear();
+  excelNumbering = false;
+  recordNumbers.length = 0;
+  records.replaceChildren();
+  for (let n = 1; n <= fixedRecordOrder.length; n++) addRecord(n === 1);
+  records.append(...fixedRecordOrder.map(n => $('record-' + n).parentElement));
+  if (initialExcelRows.length) {
+    applyExcelRows(initialExcelRows.map(row => ({...row,dc:null,ir:null,date:''})));
+  } else {
+    arrangeExcelRecords();
+    showCount();
+  }
+  $('printPages').replaceChildren();
+  printedRecords = '';
+  $('temperatureReview').hidden = true;
+  $('reviewRetryStatus').textContent = '';
+  resetRecordDirectory();
+  showPhotoMatches();
+  setImportStatus('excelStatus','已重置檢測紀錄，可上傳本年度的 Excel。');
+}
+$('clearInspection').addEventListener('click', async () => {
+  if ($('clearInspection').disabled) return;
+  if (!window.confirm('確定刪除本年度的檢測結果、檢查日期、已配對照片與新增紀錄？這會立即清除已儲存的檢測進度，且無法復原。')) return;
+  resettingInspection = true;
+  $('workspace').inert = true;
+  updateTopActions();
+  setSaveStatus('正在清除檢測紀錄…');
+  try {
+    const draft = collectDraft();
+    for (const id of Object.keys(draft.values)) {
+      if ($('recordFields').contains($(id))) delete draft.values[id];
+    }
+    Object.assign(draft,{
+      inspectionReset:true, added:[], open:[1], photos:[], excelNumbering:initialExcelRows.length > 0,
+      excelReferences:[], omittedLibraryPhotos:[], pendingIrNumbers:[], autoTemperatures:{},
+    });
+    await writeDraft(await getDraftDatabase(),draft,draftVersion);
+    draftVersion = draft.version;
+    resetInspectionView();
+    window.removeEventListener('beforeunload',warnUnsaved);
+    showCount('已清除檢測紀錄。');
+    setSaveStatus('已清除檢測紀錄並儲存。');
+  } catch (error) {
+    setSaveStatus(error?.message === 'draft-conflict' ?
+      '另一個分頁有較新的進度。請確認後重新開啟表單再清除。' :
+      '無法儲存清除結果，請重試。',true);
+  } finally {
+    resettingInspection = false;
+    $('workspace').inert = false;
+    updateTopActions();
+    $('clearInspection').focus({preventScroll:true});
+  }
+});
 async function loadSavedDraft() {
   try {
     const [draft,library] = await Promise.all([
@@ -1486,7 +1552,7 @@ async function loadSavedDraft() {
       restoreDraft(draft);
       arrangeExcelRecords();
       setSaveStatus('已載入上次儲存的進度 ' + draftDateFormat.format(draft.savedAt));
-      if (excelReferences.size) setImportStatus('excelStatus','已載入上次的 Excel 對應，共 ' + excelReferences.size + ' 筆。');
+      if (!draft.inspectionReset && excelReferences.size) setImportStatus('excelStatus','已載入上次的 Excel 對應，共 ' + excelReferences.size + ' 筆。');
       for (const n of draft.pendingIrNumbers ?? []) {
         const file = photoFiles.get(photoId(n,'IR'));
         if (file && !$('actual-' + n)?.value) void fillIrTemperature(n,file,true);
@@ -1505,6 +1571,7 @@ async function loadSavedDraft() {
     queueRecordDirectory();
   }
 }
+const initialExcelRows = [];
 const photoLibrary = new Map();
 let photoDatabase;
 const excelColumns = ['項次','盤面名稱','設備名稱','區域','DC照片編號','IR照片編號','檢查日期'];
